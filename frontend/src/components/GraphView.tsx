@@ -46,6 +46,21 @@ function shortId(id: string): string {
   return id.length > 12 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
 }
 
+function getSignalDisplayName(p: Record<string, unknown>): string {
+  const mod = p.modality ? String(p.modality).toUpperCase() : "SIG";
+  const ts = typeof p.timestamp === "string" ? p.timestamp.slice(11, 19) : "";
+  return ts ? `${mod} ${ts}` : mod;
+}
+
+function getReportDisplayName(p: Record<string, unknown>): string {
+  const mod = p.modality ? String(p.modality).toUpperCase() : "RPT";
+  const narrative =
+    typeof p.narrative === "string" && p.narrative.length > 0
+      ? p.narrative.slice(0, 28) + (p.narrative.length > 28 ? "…" : "")
+      : "";
+  return narrative ? `${mod}: ${narrative}` : mod;
+}
+
 function displayName(n: GraphNode): string {
   const p = n.props;
   switch (n.label) {
@@ -56,19 +71,10 @@ function displayName(n: GraphNode): string {
     case "Region":
     case "Location":
       return String(p.geohash ?? shortId(n.id));
-    case "Signal": {
-      const mod = p.modality ? String(p.modality).toUpperCase() : "SIG";
-      const ts = typeof p.timestamp === "string" ? p.timestamp.slice(11, 19) : "";
-      return ts ? `${mod} ${ts}` : mod;
-    }
-    case "Report": {
-      const mod = p.modality ? String(p.modality).toUpperCase() : "RPT";
-      const narrative =
-        typeof p.narrative === "string" && p.narrative.length > 0
-          ? p.narrative.slice(0, 28) + (p.narrative.length > 28 ? "…" : "")
-          : "";
-      return narrative ? `${mod}: ${narrative}` : mod;
-    }
+    case "Signal":
+      return getSignalDisplayName(p);
+    case "Report":
+      return getReportDisplayName(p);
     case "Entity":
       return String(p.name ?? p.summary ?? shortId(n.id));
     case "Episodic":
@@ -98,70 +104,109 @@ function trunc(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) + "…" : s;
 }
 
+function addLocationTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.geohash) {
+    const geohashValue = escHtml(String(p.geohash));
+    lines.push(`<div><b>geohash</b> ${geohashValue}</div>`);
+  }
+  const c = fmtCoord(p.lat, p.lon);
+  if (c) lines.push(`<div>${c}</div>`);
+}
+
+function addModalityTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.name) lines.push(`<div>${escHtml(String(p.name).toUpperCase())}</div>`);
+}
+
+function addSensorTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.id) lines.push(`<div><b>id</b> ${escHtml(String(p.id))}</div>`);
+  if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
+  if (p.last_seen_at) {
+    lines.push(`<div><b>last seen</b> ${escHtml(String(p.last_seen_at))}</div>`);
+  }
+}
+
+function addSignalTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
+  if (p.timestamp) lines.push(`<div><b>at</b> ${escHtml(String(p.timestamp))}</div>`);
+  if (p.id) lines.push(`<div><b>id</b> ${escHtml(shortId(String(p.id)))}</div>`);
+}
+
+function addReportTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
+  if (p.created_at) lines.push(`<div><b>at</b> ${escHtml(String(p.created_at))}</div>`);
+  if (typeof p.narrative === "string" && p.narrative) {
+    const narrativeContent = escHtml(trunc(p.narrative, 240));
+    lines.push(
+      `<div style="margin-top:4px;max-width:320px;white-space:normal;">${narrativeContent}</div>`,
+    );
+  }
+}
+
+function addEntityTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
+  if (typeof p.summary === "string" && p.summary) {
+    const summaryContent = escHtml(trunc(p.summary, 240));
+    lines.push(
+      `<div style="margin-top:2px;max-width:320px;white-space:normal;">${summaryContent}</div>`,
+    );
+  }
+}
+
+function addEpisodicTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
+  if (p.source) lines.push(`<div><b>source</b> ${escHtml(String(p.source))}</div>`);
+  if (typeof p.content === "string" && p.content) {
+    const contentValue = escHtml(trunc(p.content, 200));
+    lines.push(
+      `<div style="margin-top:2px;max-width:320px;white-space:normal;">${contentValue}</div>`,
+    );
+  }
+}
+
+function addCommunityTooltipLines(p: Record<string, unknown>, lines: string[]): void {
+  if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
+  if (typeof p.summary === "string" && p.summary) {
+    const summaryContent = escHtml(trunc(p.summary, 200));
+    lines.push(
+      `<div style="margin-top:2px;max-width:320px;white-space:normal;">${summaryContent}</div>`,
+    );
+  }
+}
+
 // Returns HTML rendered by react-force-graph-2d's tooltip layer.
 function tooltipFor(n: GraphNode): string {
   const p = n.props;
-  const title = `<div style="font-weight:600;color:${colorFor(n.label)};font-size:11px;text-transform:uppercase;letter-spacing:0.08em;margin-bottom:2px;">${escHtml(n.label)}</div>`;
+  const labelColor = colorFor(n.label);
+  const escapedLabel = escHtml(n.label);
+  const title = `<div style="font-weight:600;color:${labelColor};font-size:11px;text-transform:uppercase;letter-spacing:0.08em;margin-bottom:2px;">${escapedLabel}</div>`;
   const lines: string[] = [];
 
   switch (n.label) {
     case "Location":
-    case "Region": {
-      if (p.geohash) lines.push(`<div><b>geohash</b> ${escHtml(String(p.geohash))}</div>`);
-      const c = fmtCoord(p.lat, p.lon);
-      if (c) lines.push(`<div>${c}</div>`);
+    case "Region":
+      addLocationTooltipLines(p, lines);
       break;
-    }
     case "Modality":
-      if (p.name) lines.push(`<div>${escHtml(String(p.name).toUpperCase())}</div>`);
+      addModalityTooltipLines(p, lines);
       break;
-    case "Sensor": {
-      if (p.id) lines.push(`<div><b>id</b> ${escHtml(String(p.id))}</div>`);
-      if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
-      if (p.last_seen_at)
-        lines.push(`<div><b>last seen</b> ${escHtml(String(p.last_seen_at))}</div>`);
+    case "Sensor":
+      addSensorTooltipLines(p, lines);
       break;
-    }
-    case "Signal": {
-      if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
-      if (p.timestamp) lines.push(`<div><b>at</b> ${escHtml(String(p.timestamp))}</div>`);
-      if (p.id) lines.push(`<div><b>id</b> ${escHtml(shortId(String(p.id)))}</div>`);
+    case "Signal":
+      addSignalTooltipLines(p, lines);
       break;
-    }
-    case "Report": {
-      if (p.modality) lines.push(`<div><b>modality</b> ${escHtml(String(p.modality))}</div>`);
-      if (p.created_at) lines.push(`<div><b>at</b> ${escHtml(String(p.created_at))}</div>`);
-      if (typeof p.narrative === "string" && p.narrative)
-        lines.push(
-          `<div style="margin-top:4px;max-width:320px;white-space:normal;">${escHtml(trunc(p.narrative, 240))}</div>`,
-        );
+    case "Report":
+      addReportTooltipLines(p, lines);
       break;
-    }
-    case "Entity": {
-      if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
-      if (typeof p.summary === "string" && p.summary)
-        lines.push(
-          `<div style="margin-top:2px;max-width:320px;white-space:normal;">${escHtml(trunc(p.summary, 240))}</div>`,
-        );
+    case "Entity":
+      addEntityTooltipLines(p, lines);
       break;
-    }
-    case "Episodic": {
-      if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
-      if (p.source) lines.push(`<div><b>source</b> ${escHtml(String(p.source))}</div>`);
-      if (typeof p.content === "string" && p.content)
-        lines.push(
-          `<div style="margin-top:2px;max-width:320px;white-space:normal;">${escHtml(trunc(p.content, 200))}</div>`,
-        );
+    case "Episodic":
+      addEpisodicTooltipLines(p, lines);
       break;
-    }
-    case "Community": {
-      if (p.name) lines.push(`<div><b>${escHtml(String(p.name))}</b></div>`);
-      if (typeof p.summary === "string" && p.summary)
-        lines.push(
-          `<div style="margin-top:2px;max-width:320px;white-space:normal;">${escHtml(trunc(p.summary, 200))}</div>`,
-        );
+    case "Community":
+      addCommunityTooltipLines(p, lines);
       break;
-    }
     default: {
       const fallback = displayName(n);
       if (fallback) lines.push(`<div>${escHtml(fallback)}</div>`);
@@ -170,7 +215,8 @@ function tooltipFor(n: GraphNode): string {
 
   if (lines.length === 0) lines.push(`<div>${escHtml(displayName(n))}</div>`);
 
-  return `<div style="font-family:ui-sans-serif,system-ui,sans-serif;font-size:12px;line-height:1.4;color:#e2e8f0;background:rgba(9,9,11,0.95);border:1px solid rgba(63,63,70,0.8);border-radius:4px;padding:6px 8px;">${title}${lines.join("")}</div>`;
+  const linesContent = lines.join("");
+  return `<div style="font-family:ui-sans-serif,system-ui,sans-serif;font-size:12px;line-height:1.4;color:#e2e8f0;background:rgba(9,9,11,0.95);border:1px solid rgba(63,63,70,0.8);border-radius:4px;padding:6px 8px;">${title}${linesContent}</div>`;
 }
 
 export default function GraphView() {

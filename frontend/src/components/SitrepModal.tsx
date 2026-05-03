@@ -63,7 +63,7 @@ export default function SitrepModal({ open, onClose }: Props) {
 
   const download = () => {
     if (!result) return;
-    const stamp = result.as_of.replace(/[:]/g, "-");
+    const stamp = result.as_of.replace(/:/g, "-");
     const blob = new Blob([result.sitrep], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -73,14 +73,32 @@ export default function SitrepModal({ open, onClose }: Props) {
     URL.revokeObjectURL(url);
   };
 
+  // Extract nested ternary into independent statement
+  const getGenerateButtonText = () => {
+    if (pending) return "Generating…";
+    if (result) return "Regenerate";
+    return "Generate";
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          onClose();
+        }
+      }}
+      role="button"
+      tabIndex={0}
+      aria-label="Close modal"
     >
       <div
         className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
       >
         <header className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
           <div className="flex items-center gap-3">
@@ -141,7 +159,7 @@ export default function SitrepModal({ open, onClose }: Props) {
               disabled={pending}
               className="rounded bg-cyan-500/30 px-3 py-1 text-xs font-medium text-cyan-100 hover:bg-cyan-500/50 disabled:opacity-40"
             >
-              {pending ? "Generating…" : result ? "Regenerate" : "Generate"}
+              {getGenerateButtonText()}
             </button>
           </div>
         </div>

@@ -70,16 +70,17 @@ export default function LeftPanel() {
     document.body.style.userSelect = "none";
   };
 
-  const badge =
-    active === "alerts"
-      ? alertCount
-      : active === "spots"
-        ? spotCount
-        : active === "memory"
-          ? memoryCount
-          : active === "filters" && filtersDirty
-            ? "•"
-            : null;
+  // Extract nested ternary operation into independent statement
+  let badge: number | string | null = null;
+  if (active === "alerts") {
+    badge = alertCount;
+  } else if (active === "spots") {
+    badge = spotCount;
+  } else if (active === "memory") {
+    badge = memoryCount;
+  } else if (active === "filters" && filtersDirty) {
+    badge = "•";
+  }
 
   // Graph view needs much more room than the default left-panel width.
   const effectiveWidth =

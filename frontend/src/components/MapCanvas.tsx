@@ -86,14 +86,13 @@ function spotFeature(s: SpotEvent, coord: [number, number]): GeoJSON.Feature {
   };
 }
 
-function computeDisplay(
+function groupEventsBySensor(
   events: SpotEvent[],
   sensorIndex: SensorIndex,
-  mode: SpotDisplayMode,
-  map: MapLibreMap | null,
-): DisplayState {
+): { bySensor: Map<string, SpotEvent[]>; freeStanding: SpotEvent[] } {
   const bySensor = new Map<string, SpotEvent[]>();
   const freeStanding: SpotEvent[] = [];
+  
   for (const e of events) {
     if (e.sensorId && sensorIndex.labels.has(e.sensorId)) {
       const arr = bySensor.get(e.sensorId);
@@ -103,43 +102,70 @@ function computeDisplay(
       freeStanding.push(e);
     }
   }
+  
+  return { bySensor, freeStanding };
+}
 
+function computeHotSensors(bySensor: Map<string, SpotEvent[]>): Map<string, HotSensor> {
   const hot = new Map<string, HotSensor>();
   for (const [label, list] of bySensor) {
     let sev = list[0].severity;
     for (const s of list) sev = maxSeverity(sev, s.severity);
     hot.set(label, { severity: sev, count: list.length });
   }
+  return hot;
+}
 
+function createOffsetSpotFeatures(
+  bySensor: Map<string, SpotEvent[]>,
+  sensorIndex: SensorIndex,
+  map: MapLibreMap,
+): { spotFeatures: GeoJSON.Feature[]; leaderFeatures: GeoJSON.Feature[] } {
+  const spotFeatures: GeoJSON.Feature[] = [];
+  const leaderFeatures: GeoJSON.Feature[] = [];
+  
+  for (const [label, list] of bySensor) {
+    const coord = sensorIndex.coords.get(label);
+    if (!coord) continue;
+    const sorted = [...list].sort((a, b) => a.t - b.t);
+    sorted.forEach((s, i) => {
+      const off = fanOffset(map, coord, i, sorted.length);
+      spotFeatures.push(spotFeature(s, off));
+      leaderFeatures.push({
+        type: "Feature",
+        properties: {
+          sensorId: label,
+          spotId: s.id,
+          severity: s.severity,
+        },
+        geometry: { type: "LineString", coordinates: [coord, off] },
+      });
+    });
+  }
+  
+  return { spotFeatures, leaderFeatures };
+}
+
+function computeDisplay(
+  events: SpotEvent[],
+  sensorIndex: SensorIndex,
+  mode: SpotDisplayMode,
+  map: MapLibreMap | null,
+): DisplayState {
+  const { bySensor, freeStanding } = groupEventsBySensor(events, sensorIndex);
+  const hot = computeHotSensors(bySensor);
+  
   const spotFeatures: GeoJSON.Feature[] = freeStanding.map((s) =>
     spotFeature(s, s.location),
   );
   const leaderFeatures: GeoJSON.Feature[] = [];
 
   if (mode === "offset" && map) {
-    // Sensor-attached spots fan out from the sensor with a leader line.
-    for (const [label, list] of bySensor) {
-      const coord = sensorIndex.coords.get(label);
-      if (!coord) continue;
-      const sorted = [...list].sort((a, b) => a.t - b.t);
-      sorted.forEach((s, i) => {
-        const off = fanOffset(map, coord, i, sorted.length);
-        spotFeatures.push(spotFeature(s, off));
-        leaderFeatures.push({
-          type: "Feature",
-          properties: {
-            sensorId: label,
-            spotId: s.id,
-            severity: s.severity,
-          },
-          geometry: { type: "LineString", coordinates: [coord, off] },
-        });
-      });
-    }
+    const { spotFeatures: offsetSpots, leaderFeatures: offsetLeaders } = 
+      createOffsetSpotFeatures(bySensor, sensorIndex, map);
+    spotFeatures.push(...offsetSpots);
+    leaderFeatures.push(...offsetLeaders);
   }
-  // "merge" and "cluster" leave sensor-attached spots out of the spots layer:
-  // the sensor itself carries the signal (severity ring + pulse, plus a count
-  // badge in cluster mode).
 
   return {
     spots: { type: "FeatureCollection", features: spotFeatures },
@@ -163,6 +189,386 @@ function connectionsToFeatureCollection(alerts: AlertEvent[], spots: SpotEvent[]
     }
   }
   return { type: "FeatureCollection" as const, features };
+}
+
+function setupAttributionControl(map: MapLibreMap) {
+  const attribEl = map
+    .getContainer()
+    .querySelector<HTMLElement>(".maplibregl-ctrl-attrib");
+  if (!attribEl) return;
+  
+  let userToggled = false;
+  attribEl
+    .querySelector(".maplibregl-ctrl-attrib-button")
+    ?.addEventListener("click", () => {
+      userToggled = true;
+    });
+  
+  const collapseAttribution = () => {
+    if (userToggled) return;
+    attribEl.classList.remove("maplibregl-compact-show");
+    attribEl.removeAttribute("open");
+  };
+  
+  collapseAttribution();
+  map.on("styledata", collapseAttribution);
+  map.on("sourcedata", collapseAttribution);
+}
+
+function addTerrainLayers(map: MapLibreMap) {
+  if (!terrainSource) return;
+  
+  map.addSource("terrain-dem", terrainSource);
+  map.addLayer({
+    id: "hillshade",
+    type: "hillshade",
+    source: "terrain-dem",
+    paint: {
+      "hillshade-shadow-color": "#000",
+      "hillshade-highlight-color": "#fff",
+      "hillshade-exaggeration": 0.5,
+    },
+  });
+}
+
+function extractSensorIndex(geojson: GeoJSON.FeatureCollection): SensorIndex {
+  const labels = new Set<string>();
+  const coords = new Map<string, [number, number]>();
+  const isIUgs = new Set<string>();
+  
+  for (const f of geojson.features as GeoJSON.Feature[]) {
+    const p = (f.properties ?? {}) as Record<string, unknown>;
+    if (p.feature_type !== "sensor") continue;
+    const label = p.label as string | undefined;
+    if (!label || f.geometry?.type !== "Point") continue;
+    labels.add(label);
+    coords.set(label, (f.geometry as GeoJSON.Point).coordinates as [number, number]);
+    if (p.sensor_type === "i_ugs") isIUgs.add(label);
+  }
+  
+  return { labels, coords, isIUgs };
+}
+
+function addAOLayers(map: MapLibreMap) {
+  map.addLayer({
+    id: "wadi-line",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "wadi"],
+    paint: {
+      "line-color": layerColors.wadi,
+      "line-width": 2,
+      "line-opacity": 0.7,
+      "line-dasharray": [2, 2],
+    },
+  });
+
+  map.addLayer({
+    id: "msr-line",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "msr"],
+    paint: {
+      "line-color": layerColors.msr,
+      "line-width": 2,
+      "line-opacity": 0.6,
+    },
+  });
+
+  map.addLayer({
+    id: "ao-boundary",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "ao_boundary"],
+    paint: {
+      "line-color": layerColors.ao,
+      "line-width": 2.5,
+      "line-opacity": 0.9,
+    },
+  });
+
+  map.addLayer({
+    id: "nai-fill",
+    type: "fill",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "nai"],
+    paint: {
+      "fill-color": layerColors.nai,
+      "fill-opacity": 0.12,
+    },
+  });
+  map.addLayer({
+    id: "nai-line",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "nai"],
+    paint: {
+      "line-color": layerColors.nai,
+      "line-width": 2,
+      "line-opacity": 0.9,
+    },
+  });
+
+  map.addLayer({
+    id: "drone-orbit",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "drone_orbit"],
+    paint: {
+      "line-color": layerColors.drone,
+      "line-width": 2,
+      "line-dasharray": [3, 2],
+      "line-opacity": 0.85,
+    },
+  });
+
+  map.addLayer({
+    id: "sensors",
+    type: "circle",
+    source: "ao",
+    filter: [
+      "all",
+      ["==", ["get", "feature_type"], "sensor"],
+      ["!=", ["get", "sensor_type"], "i_ugs"],
+    ],
+    paint: {
+      "circle-radius": 6,
+      "circle-color": "#0f172a",
+      "circle-stroke-color": layerColors.sensor,
+      "circle-stroke-width": 2,
+    },
+  });
+
+  map.addLayer({
+    id: "i-ugs-sensors",
+    type: "circle",
+    source: "ao",
+    filter: [
+      "all",
+      ["==", ["get", "feature_type"], "sensor"],
+      ["==", ["get", "sensor_type"], "i_ugs"],
+    ],
+    paint: {
+      "circle-radius": 5,
+      "circle-color": "#0f172a",
+      "circle-stroke-color": layerColors.iUgs,
+      "circle-stroke-width": 2,
+    },
+  });
+
+  map.addLayer({
+    id: "patrol-loop",
+    type: "line",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "patrol_loop"],
+    paint: {
+      "line-color": layerColors.patrolLoop,
+      "line-width": 2,
+      "line-opacity": 0.75,
+      "line-dasharray": [2, 2],
+    },
+  });
+
+  map.addLayer({
+    id: "objective",
+    type: "circle",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "objective"],
+    paint: {
+      "circle-radius": 7,
+      "circle-color": layerColors.ao,
+      "circle-opacity": 0,
+      "circle-stroke-color": layerColors.ao,
+      "circle-stroke-width": 2.5,
+    },
+  });
+
+  map.addLayer({
+    id: "village",
+    type: "circle",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "village"],
+    paint: {
+      "circle-radius": 5,
+      "circle-color": layerColors.ao,
+      "circle-stroke-color": "#0f172a",
+      "circle-stroke-width": 1.5,
+    },
+  });
+
+  map.addLayer({
+    id: "suspected-site",
+    type: "circle",
+    source: "ao",
+    filter: ["==", ["get", "feature_type"], "suspected_site"],
+    paint: {
+      "circle-radius": 8,
+      "circle-color": layerColors.suspected,
+      "circle-opacity": 0.25,
+      "circle-stroke-color": layerColors.suspected,
+      "circle-stroke-width": 2,
+    },
+  });
+}
+
+function addConnectionsLayer(map: MapLibreMap) {
+  map.addSource("connections", {
+    type: "geojson",
+    data: { type: "FeatureCollection", features: [] },
+  });
+  map.addLayer({
+    id: "connections-layer",
+    type: "line",
+    source: "connections",
+    paint: {
+      "line-color": colors.cyan,
+      "line-width": 1.2,
+      "line-opacity": 0.45,
+      "line-dasharray": [1, 2],
+    },
+  });
+}
+
+function addSpotLayers(map: MapLibreMap) {
+  const severityMatch: maplibregl.ExpressionSpecification = [
+    "match",
+    ["get", "severity"],
+    "low",
+    colors.severity.low,
+    "med",
+    colors.severity.med,
+    "med-high",
+    colors.severity.medHigh,
+    "high",
+    colors.severity.high,
+    "#94a3b8",
+  ];
+
+  map.addSource("leaders", {
+    type: "geojson",
+    data: { type: "FeatureCollection", features: [] },
+  });
+  map.addLayer({
+    id: "leaders-layer",
+    type: "line",
+    source: "leaders",
+    paint: {
+      "line-color": severityMatch,
+      "line-width": 1.2,
+      "line-opacity": 0.7,
+      "line-dasharray": [2, 2],
+    },
+  });
+
+  map.addSource("spots", {
+    type: "geojson",
+    data: { type: "FeatureCollection", features: [] },
+  });
+  map.addLayer({
+    id: "spots-halo",
+    type: "circle",
+    source: "spots",
+    paint: {
+      "circle-radius": 16,
+      "circle-color": severityMatch,
+      "circle-opacity": 0.65,
+      "circle-stroke-color": "#0f172a",
+      "circle-stroke-width": 1,
+      "circle-stroke-opacity": 0.5,
+    },
+  });
+
+  map.addLayer({
+    id: "spots-layer",
+    type: "symbol",
+    source: "spots",
+    layout: {
+      "text-field": "●",
+      "text-size": 14,
+      "text-allow-overlap": true,
+      "text-ignore-placement": true,
+    },
+    paint: {
+      "text-color": "#f8fafc",
+      "text-halo-color": "#0f172a",
+      "text-halo-width": 1.5,
+    },
+  });
+}
+
+function addLabelsLayer(map: MapLibreMap) {
+  map.addLayer({
+    id: "ao-labels",
+    type: "symbol",
+    source: "ao",
+    filter: [
+      "in",
+      ["get", "feature_type"],
+      ["literal", ["ao_boundary", "nai", "objective", "village", "suspected_site"]],
+    ],
+    layout: {
+      "text-field": ["get", "label"],
+      "text-size": 11,
+      "text-offset": [0, 1.2],
+      "text-anchor": "top",
+    },
+    paint: {
+      "text-color": "#f8fafc",
+      "text-halo-color": "#0f172a",
+      "text-halo-width": 1.5,
+    },
+  });
+}
+
+function setupClickHandlers(map: MapLibreMap, setSelection: (sel: any) => void) {
+  for (const layerId of ["spots-layer", "spots-halo"]) {
+    map.on("click", layerId, (e) => {
+      const f = e.features?.[0];
+      if (!f) return;
+      const id = f.properties?.id as string;
+      if (id) setSelection({ kind: "spot", id });
+    });
+  }
+  
+  for (const layerId of ["sensors", "i-ugs-sensors"]) {
+    map.on("click", layerId, (e) => {
+      const f = e.features?.[0];
+      if (!f) return;
+      const id = f.properties?.label as string;
+      if (id) setSelection({ kind: "sensor", id });
+    });
+  }
+
+  for (const id of ["spots-layer", "spots-halo", "sensors", "i-ugs-sensors"]) {
+    map.on("mouseenter", id, () => (map.getCanvas().style.cursor = "pointer"));
+    map.on("mouseleave", id, () => (map.getCanvas().style.cursor = ""));
+  }
+}
+
+async function loadAndSetupAOData(
+  map: MapLibreMap,
+  setSelection: (sel: any) => void,
+  setSensorIndex: (index: SensorIndex) => void,
+  setStyleReady: (ready: boolean) => void,
+) {
+  try {
+    const res = await fetch(GEOJSON_URL);
+    const geojson = await res.json();
+    map.addSource("ao", { type: "geojson", data: geojson });
+
+    const sensorIndex = extractSensorIndex(geojson);
+    setSensorIndex(sensorIndex);
+
+    addAOLayers(map);
+    addConnectionsLayer(map);
+    addSpotLayers(map);
+    addLabelsLayer(map);
+    setupClickHandlers(map, setSelection);
+
+    setStyleReady(true);
+  } catch (err) {
+    console.error("Failed to load AO geojson", err);
+  }
 }
 
 export default function MapCanvas() {
@@ -232,25 +638,7 @@ export default function MapCanvas() {
     mapRef.current = map;
     setMapInstance(map);
 
-    const attribEl = map
-      .getContainer()
-      .querySelector<HTMLElement>(".maplibregl-ctrl-attrib");
-    if (attribEl) {
-      let userToggled = false;
-      attribEl
-        .querySelector(".maplibregl-ctrl-attrib-button")
-        ?.addEventListener("click", () => {
-          userToggled = true;
-        });
-      const collapseAttribution = () => {
-        if (userToggled) return;
-        attribEl.classList.remove("maplibregl-compact-show");
-        attribEl.removeAttribute("open");
-      };
-      collapseAttribution();
-      map.on("styledata", collapseAttribution);
-      map.on("sourcedata", collapseAttribution);
-    }
+    setupAttributionControl(map);
 
     map.addControl(
       new maplibregl.NavigationControl({ showCompass: true }),
@@ -259,339 +647,8 @@ export default function MapCanvas() {
     map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
 
     map.on("load", async () => {
-      if (terrainSource) {
-        map.addSource("terrain-dem", terrainSource);
-        map.addLayer({
-          id: "hillshade",
-          type: "hillshade",
-          source: "terrain-dem",
-          paint: {
-            "hillshade-shadow-color": "#000",
-            "hillshade-highlight-color": "#fff",
-            "hillshade-exaggeration": 0.5,
-          },
-        });
-      }
-
-      try {
-        const res = await fetch(GEOJSON_URL);
-        const geojson = await res.json();
-        map.addSource("ao", { type: "geojson", data: geojson });
-
-        const labels = new Set<string>();
-        const coords = new Map<string, [number, number]>();
-        const isIUgs = new Set<string>();
-        for (const f of geojson.features as GeoJSON.Feature[]) {
-          const p = (f.properties ?? {}) as Record<string, unknown>;
-          if (p.feature_type !== "sensor") continue;
-          const label = p.label as string | undefined;
-          if (!label || f.geometry?.type !== "Point") continue;
-          labels.add(label);
-          coords.set(label, (f.geometry as GeoJSON.Point).coordinates as [number, number]);
-          if (p.sensor_type === "i_ugs") isIUgs.add(label);
-        }
-        setSensorIndex({ labels, coords, isIUgs });
-
-        map.addLayer({
-          id: "wadi-line",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "wadi"],
-          paint: {
-            "line-color": layerColors.wadi,
-            "line-width": 2,
-            "line-opacity": 0.7,
-            "line-dasharray": [2, 2],
-          },
-        });
-
-        map.addLayer({
-          id: "msr-line",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "msr"],
-          paint: {
-            "line-color": layerColors.msr,
-            "line-width": 2,
-            "line-opacity": 0.6,
-          },
-        });
-
-        map.addLayer({
-          id: "ao-boundary",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "ao_boundary"],
-          paint: {
-            "line-color": layerColors.ao,
-            "line-width": 2.5,
-            "line-opacity": 0.9,
-          },
-        });
-
-        map.addLayer({
-          id: "nai-fill",
-          type: "fill",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "nai"],
-          paint: {
-            "fill-color": layerColors.nai,
-            "fill-opacity": 0.12,
-          },
-        });
-        map.addLayer({
-          id: "nai-line",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "nai"],
-          paint: {
-            "line-color": layerColors.nai,
-            "line-width": 2,
-            "line-opacity": 0.9,
-          },
-        });
-
-        map.addLayer({
-          id: "drone-orbit",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "drone_orbit"],
-          paint: {
-            "line-color": layerColors.drone,
-            "line-width": 2,
-            "line-dasharray": [3, 2],
-            "line-opacity": 0.85,
-          },
-        });
-
-        map.addLayer({
-          id: "sensors",
-          type: "circle",
-          source: "ao",
-          filter: [
-            "all",
-            ["==", ["get", "feature_type"], "sensor"],
-            ["!=", ["get", "sensor_type"], "i_ugs"],
-          ],
-          paint: {
-            "circle-radius": 6,
-            "circle-color": "#0f172a",
-            "circle-stroke-color": layerColors.sensor,
-            "circle-stroke-width": 2,
-          },
-        });
-
-        map.addLayer({
-          id: "i-ugs-sensors",
-          type: "circle",
-          source: "ao",
-          filter: [
-            "all",
-            ["==", ["get", "feature_type"], "sensor"],
-            ["==", ["get", "sensor_type"], "i_ugs"],
-          ],
-          paint: {
-            "circle-radius": 5,
-            "circle-color": "#0f172a",
-            "circle-stroke-color": layerColors.iUgs,
-            "circle-stroke-width": 2,
-          },
-        });
-
-        map.addLayer({
-          id: "patrol-loop",
-          type: "line",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "patrol_loop"],
-          paint: {
-            "line-color": layerColors.patrolLoop,
-            "line-width": 2,
-            "line-opacity": 0.75,
-            "line-dasharray": [2, 2],
-          },
-        });
-
-        map.addLayer({
-          id: "objective",
-          type: "circle",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "objective"],
-          paint: {
-            "circle-radius": 7,
-            "circle-color": layerColors.ao,
-            "circle-opacity": 0,
-            "circle-stroke-color": layerColors.ao,
-            "circle-stroke-width": 2.5,
-          },
-        });
-
-        map.addLayer({
-          id: "village",
-          type: "circle",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "village"],
-          paint: {
-            "circle-radius": 5,
-            "circle-color": layerColors.ao,
-            "circle-stroke-color": "#0f172a",
-            "circle-stroke-width": 1.5,
-          },
-        });
-
-        map.addLayer({
-          id: "suspected-site",
-          type: "circle",
-          source: "ao",
-          filter: ["==", ["get", "feature_type"], "suspected_site"],
-          paint: {
-            "circle-radius": 8,
-            "circle-color": layerColors.suspected,
-            "circle-opacity": 0.25,
-            "circle-stroke-color": layerColors.suspected,
-            "circle-stroke-width": 2,
-          },
-        });
-
-        // Connection lines (alert ← contributing spots)
-        map.addSource("connections", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
-        });
-        map.addLayer({
-          id: "connections-layer",
-          type: "line",
-          source: "connections",
-          paint: {
-            "line-color": colors.cyan,
-            "line-width": 1.2,
-            "line-opacity": 0.45,
-            "line-dasharray": [1, 2],
-          },
-        });
-
-        // SPOT halo: severity-colored disc behind the glyph; reused by the
-        // lollipop leader lines that connect a sensor to its offset spots.
-        const severityMatch: maplibregl.ExpressionSpecification = [
-          "match",
-          ["get", "severity"],
-          "low",
-          colors.severity.low,
-          "med",
-          colors.severity.med,
-          "med-high",
-          colors.severity.medHigh,
-          "high",
-          colors.severity.high,
-          "#94a3b8",
-        ];
-
-        // Lollipop leaders (sensor → offset spot). Empty unless display mode
-        // is "offset"; managed by an effect below.
-        map.addSource("leaders", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
-        });
-        map.addLayer({
-          id: "leaders-layer",
-          type: "line",
-          source: "leaders",
-          paint: {
-            "line-color": severityMatch,
-            "line-width": 1.2,
-            "line-opacity": 0.7,
-            "line-dasharray": [2, 2],
-          },
-        });
-
-        // Dynamic SPOT layer
-        map.addSource("spots", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
-        });
-        map.addLayer({
-          id: "spots-halo",
-          type: "circle",
-          source: "spots",
-          paint: {
-            "circle-radius": 16,
-            "circle-color": severityMatch,
-            "circle-opacity": 0.65,
-            "circle-stroke-color": "#0f172a",
-            "circle-stroke-width": 1,
-            "circle-stroke-opacity": 0.5,
-          },
-        });
-
-        // SPOT glyph: single shape — reporter type lives in the detail panel.
-        // Sensor-attached spots are filtered out and instead "upgrade" the
-        // sensor's own ring (severity stroke + pulse), so the SPOT layer only
-        // renders free-standing reports (e.g. human-typed observations).
-        map.addLayer({
-          id: "spots-layer",
-          type: "symbol",
-          source: "spots",
-          layout: {
-            "text-field": "●",
-            "text-size": 14,
-            "text-allow-overlap": true,
-            "text-ignore-placement": true,
-          },
-          paint: {
-            "text-color": "#f8fafc",
-            "text-halo-color": "#0f172a",
-            "text-halo-width": 1.5,
-          },
-        });
-
-        map.addLayer({
-          id: "ao-labels",
-          type: "symbol",
-          source: "ao",
-          filter: [
-            "in",
-            ["get", "feature_type"],
-            ["literal", ["ao_boundary", "nai", "objective", "village", "suspected_site"]],
-          ],
-          layout: {
-            "text-field": ["get", "label"],
-            "text-size": 11,
-            "text-offset": [0, 1.2],
-            "text-anchor": "top",
-          },
-          paint: {
-            "text-color": "#f8fafc",
-            "text-halo-color": "#0f172a",
-            "text-halo-width": 1.5,
-          },
-        });
-
-        // Click handlers
-        for (const layerId of ["spots-layer", "spots-halo"]) {
-          map.on("click", layerId, (e) => {
-            const f = e.features?.[0];
-            if (!f) return;
-            const id = f.properties?.id as string;
-            if (id) setSelection({ kind: "spot", id });
-          });
-        }
-        for (const layerId of ["sensors", "i-ugs-sensors"]) {
-          map.on("click", layerId, (e) => {
-            const f = e.features?.[0];
-            if (!f) return;
-            const id = f.properties?.label as string;
-            if (id) setSelection({ kind: "sensor", id });
-          });
-        }
-
-        for (const id of ["spots-layer", "spots-halo", "sensors", "i-ugs-sensors"]) {
-          map.on("mouseenter", id, () => (map.getCanvas().style.cursor = "pointer"));
-          map.on("mouseleave", id, () => (map.getCanvas().style.cursor = ""));
-        }
-
-        setStyleReady(true);
-      } catch (err) {
-        console.error("Failed to load AO geojson", err);
-      }
+      addTerrainLayers(map);
+      await loadAndSetupAOData(map, setSelection, setSensorIndex, setStyleReady);
     });
 
     const markers = markersRef.current;
@@ -758,79 +815,3 @@ export default function MapCanvas() {
 
   // Update connection lines whenever alerts or events change.
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !styleReady) return;
-    const src = map.getSource("connections");
-    if (src && "setData" in src) {
-      (src as maplibregl.GeoJSONSource).setData(
-        connectionsToFeatureCollection(alerts, events),
-      );
-    }
-  }, [alerts, events, styleReady]);
-
-  // Manage alert pulse markers as DOM elements.
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !styleReady) return;
-
-    const seen = new Set<string>();
-    for (const a of alerts) {
-      seen.add(a.id);
-      if (markersRef.current.has(a.id)) continue;
-      const el = document.createElement("div");
-      el.className = "alert-pulse-marker";
-      el.style.setProperty("--alert-color", severityColor(a.severity));
-      el.style.cursor = "pointer";
-      el.style.pointerEvents = "auto";
-      el.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        setSelection({ kind: "alert", id: a.id });
-      });
-      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
-        .setLngLat(a.location)
-        .addTo(map);
-      markersRef.current.set(a.id, marker);
-    }
-    for (const [id, m] of markersRef.current) {
-      if (!seen.has(id)) {
-        m.remove();
-        markersRef.current.delete(id);
-      }
-    }
-  }, [alerts, styleReady, setSelection]);
-
-  // Resize map when the agent panel toggles so MapLibre redraws to the new width.
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !styleReady) return;
-    const id = window.setTimeout(() => map.resize(), 320);
-    return () => window.clearTimeout(id);
-  }, [chatOpen, styleReady]);
-
-  // Layer visibility.
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !styleReady) return;
-    const setVis = (id: string, visible: boolean) => {
-      if (!map.getLayer(id)) return;
-      map.setLayoutProperty(id, "visibility", visible ? "visible" : "none");
-    };
-    setVis("sensors", visibleLayers.has("sensors"));
-    setVis("i-ugs-sensors", visibleLayers.has("sensors"));
-    setVis("nai-fill", visibleLayers.has("nais"));
-    setVis("nai-line", visibleLayers.has("nais"));
-    setVis("drone-orbit", visibleLayers.has("drone-orbit"));
-    setVis("spots-layer", visibleLayers.has("spots"));
-    setVis("spots-halo", visibleLayers.has("spots"));
-    setVis("leaders-layer", visibleLayers.has("spots"));
-    setVis("connections-layer", visibleLayers.has("alerts"));
-    setVis("patrol-loop", visibleLayers.has("inferred"));
-  }, [visibleLayers, styleReady]);
-
-  return (
-    <div
-      ref={containerRef}
-      style={{ position: "absolute", inset: 0 }}
-    />
-  );
-}

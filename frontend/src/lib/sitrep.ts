@@ -16,7 +16,8 @@ export async function generateSitrep(windowMinutes: number): Promise<SitrepRespo
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`sitrep failed: HTTP ${res.status}${text ? ` — ${text}` : ""}`);
+    const textSuffix = text ? ` — ${text}` : "";
+    throw new Error(`sitrep failed: HTTP ${res.status}${textSuffix}`);
   }
   return (await res.json()) as SitrepResponse;
 }

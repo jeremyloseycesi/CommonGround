@@ -117,6 +117,24 @@ const DOWNSTREAM_OF_REPORT: Array<{ key: StaticStageKey; delay: number }> = [
   { key: "neo4j", delay: 1050 },
 ];
 
+function addUnkeyedSourceSensors(
+  seen: Map<string, Sensor>,
+  events: Array<{ sensorId?: string; source: SpotSource }>,
+) {
+  const unkeyedSources = new Set<SpotSource>();
+  for (const e of events) {
+    if (!e.sensorId) {
+      unkeyedSources.add(e.source);
+    }
+  }
+  for (const src of unkeyedSources) {
+    const placeholder = `__src:${src}`;
+    if (!seen.has(placeholder)) {
+      seen.set(placeholder, { id: placeholder, source: src });
+    }
+  }
+}
+
 export default function FlowDiagram() {
   const events = useMapStore((s) => s.events);
   const alerts = useMapStore((s) => s.alerts);
@@ -167,22 +185,7 @@ export default function FlowDiagram() {
     }
     // Also include un-IDed event sources as a single bucket per source
     // so drone/human still show up even without a stable sensor ID.
-    const unkeyedSources = new Set<SpotSource>();
-    for (const e of events) {
-      if (e.sensorId) continue;
-      unkeyedSources.add(e.source);
-    }
-    for (const src of unkeyedSources) {
-      const placeholder = `__src:${src}`;
-      if (!seen.has(placeholder)) {
-        const label = src === "i-ugs" ? "I-UGS" : src.toUpperCase();
-        seen.set(placeholder, { id: placeholder, source: src });
-        // Reuse Sensor.id as the unique key; render the label nicely below.
-        // Store the display label by stashing on a side map handled in render.
-        // (Implemented via a label override in the rendering loop.)
-        void label;
-      }
-    }
+    addUnkeyedSourceSensors(seen, events);
     return Array.from(seen.values());
   }, [registrySensors, events]);
 
@@ -344,7 +347,7 @@ export default function FlowDiagram() {
                 const begin = -(e.duration / e.tokens) * i;
                 return (
                   <circle
-                    key={`${e.id}-tok-${i}`}
+                    key={`tok-${i}`}
                     r={2.4}
                     fill={e.color}
                     style={{ filter: `drop-shadow(0 0 3px ${e.color})` }}
@@ -369,6 +372,7 @@ export default function FlowDiagram() {
             const boostKey = boostTokens[s.key] ?? 0;
             const isSensor = s.h === SENSOR_H;
             const fontSize = isSensor ? 8.5 : 12;
+            const textYOffset = s.sub ? s.cy - 2 : s.cy + (isSensor ? 3 : 4);
             return (
               <g key={s.key}>
                 <rect
@@ -412,7 +416,7 @@ export default function FlowDiagram() {
                 />
                 <text
                   x={s.cx}
-                  y={s.sub ? s.cy - 2 : s.cy + (isSensor ? 3 : 4)}
+                  y={textYOffset}
                   textAnchor="middle"
                   fill={s.color}
                   fontSize={fontSize}
