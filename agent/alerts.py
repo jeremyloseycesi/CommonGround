@@ -80,6 +80,65 @@ def _summary(
     return f"{headline} {loc} — {reports} {noun} ({sensors})"
 
 
+def _create_geohash_entry(row: dict, gh: str) -> dict[str, Any]:
+    """Create a new geohash entry from a row."""
+    return {
+        "geohash": gh,
+        "lat": row.get("lat"),
+        "lon": row.get("lon"),
+        "mods": [],
+        "report_ids": [],
+        "report_count": 0,
+        "sources": [],
+        "first_seen": row.get("first_seen"),
+        "latest": row.get("latest"),
+    }
+
+
+def _update_entry_mods(entry: dict[str, Any], row: dict) -> None:
+    """Update modalities in the entry from the row."""
+    for m in row.get("mods", []):
+        if m and m not in entry["mods"]:
+            entry["mods"].append(m)
+
+
+def _update_entry_report_ids(entry: dict[str, Any], row: dict) -> None:
+    """Update report IDs in the entry from the row."""
+    for rid in row.get("report_ids", []):
+        if rid and rid not in entry["report_ids"]:
+            entry["report_ids"].append(rid)
+
+
+def _update_entry_report_count(entry: dict[str, Any], row: dict) -> None:
+    """Update report count in the entry from the row."""
+    n = row.get("reports") or row.get("recent") or 0
+    entry["report_count"] = max(entry["report_count"], int(n))
+
+
+def _update_entry_latest(entry: dict[str, Any], row: dict) -> None:
+    """Update latest timestamp in the entry from the row."""
+    if row.get("latest") and (
+        not entry["latest"] or row["latest"] > entry["latest"]
+    ):
+        entry["latest"] = row["latest"]
+
+
+def _process_heuristic_row(
+    by_geohash: dict[str, dict[str, Any]], row: dict, label: str
+) -> None:
+    """Process a single heuristic row and update the by_geohash dictionary."""
+    gh = row.get("geohash")
+    if not gh:
+        return
+    
+    entry = by_geohash.setdefault(gh, _create_geohash_entry(row, gh))
+    entry["sources"].append(label)
+    _update_entry_mods(entry, row)
+    _update_entry_report_ids(entry, row)
+    _update_entry_report_count(entry, row)
+    _update_entry_latest(entry, row)
+
+
 def derive_alerts(heuristics: dict[str, list[dict]]) -> list[dict[str, Any]]:
     """Build one alert per region from heuristic outputs that warrant attention."""
     by_geohash: dict[str, dict[str, Any]] = {}
@@ -91,36 +150,7 @@ def derive_alerts(heuristics: dict[str, list[dict]]) -> list[dict[str, Any]]:
     }
     for key, label in triggers.items():
         for row in heuristics.get(key, []):
-            gh = row.get("geohash")
-            if not gh:
-                continue
-            entry = by_geohash.setdefault(
-                gh,
-                {
-                    "geohash": gh,
-                    "lat": row.get("lat"),
-                    "lon": row.get("lon"),
-                    "mods": [],
-                    "report_ids": [],
-                    "report_count": 0,
-                    "sources": [],
-                    "first_seen": row.get("first_seen"),
-                    "latest": row.get("latest"),
-                },
-            )
-            entry["sources"].append(label)
-            for m in row.get("mods", []):
-                if m and m not in entry["mods"]:
-                    entry["mods"].append(m)
-            for rid in row.get("report_ids", []):
-                if rid and rid not in entry["report_ids"]:
-                    entry["report_ids"].append(rid)
-            n = row.get("reports") or row.get("recent") or 0
-            entry["report_count"] = max(entry["report_count"], int(n))
-            if row.get("latest") and (
-                not entry["latest"] or row["latest"] > entry["latest"]
-            ):
-                entry["latest"] = row["latest"]
+            _process_heuristic_row(by_geohash, row, label)
 
     return list(by_geohash.values())
 
